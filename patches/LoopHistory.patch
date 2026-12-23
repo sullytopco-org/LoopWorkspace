@@ -61,7 +61,7 @@
 +}
 +
 +
-+// Only use existing permissions. No authorization requests, writes, observers or pump APIs.
++@available(iOS 17, macOS 14, *)
 +enum ReviewHealth {
 +    static func load(store: HKHealthStore, source: HKSource, start: Date, end: Date) async throws -> [ReviewEntry] {
 +        var records = [ReviewEntry]()
