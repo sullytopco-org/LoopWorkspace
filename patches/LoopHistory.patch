@@ -1,0 +1,332 @@
+--- a/Loop/Loop/Views/SettingsView.swift
++++ b/Loop/Loop/Views/SettingsView.swift
+@@ -11,6 +11,315 @@
+ import MockKit
+ import SwiftUI
+ import HealthKit
++import Charts
++
++
++struct ReviewEntry: Identifiable {
++    enum Kind: String, CaseIterable { case glucose = "Glucose", carbs = "Carbs", bolus = "Bolus", basal = "Basal", other = "Insulin" }
++    let id: UUID
++    let date: Date
++    let kind: Kind
++    let value: Double // mmol/L, grams or delivered units
++    init(_ date: Date, _ kind: Kind, _ value: Double, id: UUID = UUID()) {
++        self.date = date
++        self.kind = kind
++        self.value = value
++        self.id = id
++    }
++}
++
++struct ReviewStats {
++    let readings: [ReviewEntry]
++    let coverage: Double
++    let mean: Double?
++    let gmi: Double?
++    let low, range, high: Double
++    init(_ entries: [ReviewEntry], start: Date, end: Date) {
++        // One representative reading per non-empty five-minute interval.
++        var bins = [Int:ReviewEntry]()
++        for e in entries where e.kind == .glucose && e.value.isFinite && e.value > 0 && e.date >= start && e.date < end {
++            let i = Int(e.date.timeIntervalSince(start) / 300)
++            if let existing = bins[i], existing.date >= e.date { continue }
++            bins[i] = e
++        }
++        let points = bins.values.sorted { $0.date < $1.date }
++        readings = points
++        let count = Double(points.count)
++        let duration = end.timeIntervalSince(start)
++        let fraction = count / max(1,ceil(duration/300))
++        coverage = fraction
++        let average = points.reduce(0.0) { $0 + $1.value } / max(count,1)
++        mean = points.isEmpty ? nil : average
++        gmi = duration >= 14*86400 && fraction >= 0.70 ? 3.31 + 0.02392 * average * 18.01559 : nil
++        low = Double(points.filter { $0.value < 3.9 }.count) / max(1,count)
++        high = Double(points.filter { $0.value > 10 }.count) / max(1,count)
++        range = points.isEmpty ? 0 : max(0,1-low-high)
++    }
++}
++
++struct ReviewPod: Identifiable, Codable {
++    var id = UUID()
++    let start, end: Date
++    let site, reason: String
++    var minutes: Int { Int(end.timeIntervalSince(start)/60) }
++    func allowed(in pods: [ReviewPod], now: Date) -> Bool {
++        start < end && end <= now && !pods.contains { start < $0.end && end > $0.start }
++    }
++}
++
++
++// Only use existing permissions. No authorization requests, writes, observers or pump APIs.
++enum ReviewHealth {
++    static func load(store: HKHealthStore, source: HKSource, start: Date, end: Date) async throws -> [ReviewEntry] {
++        var records = [ReviewEntry]()
++        let window = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
++        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [window,HKQuery.predicateForObjects(from: source)])
++        for key: HKQuantityTypeIdentifier in [.bloodGlucose,.dietaryCarbohydrates,.insulinDelivery] {
++            let type = HKQuantityType(key)
++            let descriptor = HKSampleQueryDescriptor(predicates: [.quantitySample(type:type,predicate:predicate)],sortDescriptors:[])
++            let samples = try await descriptor.result(for:store)
++            for sample in samples where sample.startDate < end {
++                let kind: ReviewEntry.Kind
++                let unit: HKUnit
++                switch key {
++                case .bloodGlucose:
++                    if sample.metadata?[HKMetadataKeyWasUserEntered] as? Bool == true { continue }
++                    kind = .glucose
++                    unit = HKUnit.moleUnit(with:.milli,molarMass:HKUnitMolarMassBloodGlucose).unitDivided(by:.liter())
++                case .dietaryCarbohydrates:
++                    kind = .carbs
++                    unit = .gram()
++                default:
++                    let reason = (sample.metadata?[HKMetadataKeyInsulinDeliveryReason] as? NSNumber)?.intValue
++                    if reason == HKInsulinDeliveryReason.basal.rawValue { kind = .basal }
++                    else if reason == HKInsulinDeliveryReason.bolus.rawValue { kind = .bolus }
++                    else { kind = .other }
++                    unit = .internationalUnit()
++                }
++                records.append(ReviewEntry(sample.startDate,kind,sample.quantity.doubleValue(for:unit),id:sample.uuid))
++            }
++        }
++        return records.sorted { $0.date > $1.date }
++    }
++}
++
++
++@available(iOS 17, macOS 14, *)
++struct ReviewView: View {
++    let records: [ReviewEntry]
++    let until: Date
++    let source: String
++    var persistPods = false
++    @State private var podError = false
++    @State private var loadedPods = false
++    func loadPods() {
++        guard persistPods, !loadedPods else { return }
++        do {
++            pods = try ReviewPodStore.read(from: ReviewPodStore.location())
++            loadedPods = true
++            podError = false
++        } catch { podError = true }
++    }
++    func updatePods(_ rows: [ReviewPod]) {
++        if persistPods {
++            guard loadedPods else { return }
++            do { try ReviewPodStore.save(rows, to: ReviewPodStore.location()) }
++            catch { podError = true; return }
++        }
++        pods = rows
++        podError = false
++    }
++    @State private var section = "Day"
++    @State private var day = Date()
++    @State private var span = 14
++    @State private var filter = "All"
++    @State private var cursor: Date?
++    @State private var pods: [ReviewPod] = []
++    @State private var site = "Left abdomen"
++    @State private var reason = "Scheduled change"
++    @State private var start = Date().addingTimeInterval(-48*3600)
++    @State private var end = Date()
++    private var midnight: Date { Calendar.current.startOfDay(for:day) }
++    private var tomorrow: Date { Calendar.current.date(byAdding:.day,value:1,to:midnight)! }
++    private var daily: [ReviewEntry] { records.filter { $0.date >= midnight && $0.date < tomorrow && $0.date < until }.sorted { $0.date > $1.date } }
++    var body: some View {
++        VStack(alignment:.leading,spacing:14) {
++            Text("History").font(.largeTitle.bold())
++            Text(source + "  ·  Retrospective only  ·  Never use for dosing").font(.caption.bold()).foregroundStyle(.orange)
++            Picker("Review",selection:$section) {
++                ForEach(["Day","Trends","Log","Pods"],id: \.self) { Text($0) }
++            }.pickerStyle(.segmented).labelsHidden()
++            if section == "Day" || section == "Log" {
++                HStack {
++                    Button { shift(-1) } label: { Image(systemName:"chevron.left") }.accessibilityLabel("Previous day").disabled(midnight <= until.addingTimeInterval(-90*86400))
++                    Spacer()
++                    DatePicker("Day",selection:$day,in:until.addingTimeInterval(-90*86400)...until,displayedComponents:.date).labelsHidden()
++                    Spacer()
++                    Button { shift(1) } label: { Image(systemName:"chevron.right") }.disabled(tomorrow > until).accessibilityLabel("Next day")
++                }
++            }
++            if section == "Log" { timeline }
++            else {
++                ScrollView {
++                    VStack(alignment:.leading,spacing:18) {
++                        switch section {
++                        case "Day": dayView
++                        case "Trends": trends
++                        default: podView
++                        }
++                    }.frame(maxWidth:.infinity,alignment:.leading)
++                }
++            }
++        }.padding().onAppear { day = until; loadPods() }.onChange(of:day) { _,_ in cursor = nil }
++    }
++    func shift(_ days: Int) { day = max(until.addingTimeInterval(-90*86400),min(until, Calendar.current.date(byAdding:.day,value:days,to:midnight)!)) }
++    var dayView: some View {
++        let entries = daily
++        let stats = ReviewStats(entries,start:midnight,end:min(tomorrow,until))
++        let nearest = cursor.flatMap { d in stats.readings.min { abs($0.date.timeIntervalSince(d)) < abs($1.date.timeIntervalSince(d)) } }
++        return VStack(alignment:.leading,spacing:16) {
++            if midnight < until.addingTimeInterval(-90*86400) { Text("Partial day at start of 90-day window.") }
++            if let p = nearest, let x = cursor, abs(p.date.timeIntervalSince(x)) <= 300 {
++                Text(p.date.formatted(date:.omitted,time:.shortened) + String(format:"   %.1f mmol/L",p.value)).bold()
++            } else { Text(cursor == nil ? "Drag across the chart to inspect glucose" : "No nearby reading").font(.callout) }
++            Chart {
++                RectangleMark(xStart:.value("From",midnight),xEnd:.value("To",tomorrow),yStart:.value("Low",3.9),yEnd:.value("High",10))
++                    .foregroundStyle(.teal.opacity(0.10))
++                ForEach(stats.readings) { e in
++                    PointMark(x:.value("Time",e.date),y:.value("mmol/L",e.value))
++                        .symbolSize(12).foregroundStyle(e.value < 3.9 ? Color.red : e.value > 10 ? .orange : .teal)
++                }
++                if let x = cursor { RuleMark(x:.value("Selected",x)).foregroundStyle(.secondary) }
++            }.chartXScale(domain:midnight...tomorrow).chartXSelection(value:$cursor).frame(height:190)
++            summary(stats)
++            Divider()
++            Text("Logged entries").font(.headline)
++            ForEach(entries.filter { $0.kind != .glucose }.prefix(6)) { row($0) }
++            Button("View full log") { filter = "All"; section = "Log" }
++        }
++    }
++    func summary(_ s: ReviewStats) -> some View {
++        VStack(alignment:.leading,spacing:10) {
++            if let mean = s.mean {
++                Text(String(format:"%.1f mmol/L",mean)).font(.title.bold())
++                Text(String(format:"Mean glucose  ·  %.1f%% of 5-minute intervals recorded",s.coverage*100)).foregroundStyle(.secondary)
++                ForEach(["Below 3.9","In range 3.9–10","Above 10"],id: \.self) { label in
++                    let v = label == "Below 3.9" ? s.low : label == "Above 10" ? s.high : s.range
++                    LabeledContent(label,value:String(format:"%.1f%%",v*100))
++                    ProgressView(value:v).tint(label == "Below 3.9" ? Color.red : label == "Above 10" ? .orange : .teal)
++                }
++            } else { Text("No glucose records available. Check source and read permissions.") }
++        }
++    }
++    var trends: some View {
++        let stats = ReviewStats(records,start:until.addingTimeInterval(-Double(span)*86400),end:until)
++        return VStack(alignment:.leading,spacing:14) {
++            Picker("Days",selection:$span) { ForEach([7,14,30,90],id: \.self) { Text("\($0) days") } }.pickerStyle(.segmented)
++            Text("Ending " + until.formatted()).font(.caption)
++            if let g = stats.gmi {
++                Text(String(format:"GMI  %.1f%%  ·  %.0f mmol/mol",g,(g-2.152)*10.929)).font(.title2.bold())
++                Text("Sensor estimate. Laboratory HbA1c can differ.")
++            } else { Text("GMI needs at least 14 days and 70% coverage.") }
++            summary(stats)
++            Text("Percentages use the last reading in each recorded five-minute interval. Gaps are excluded.").font(.caption)
++        }
++    }
++    var timeline: some View {
++        VStack {
++            Picker("Filter",selection:$filter) {
++                ForEach(["All","Glucose","Carbs","Insulin"],id: \.self) { Text($0) }
++            }.pickerStyle(.segmented)
++            let list = daily.filter { filter == "All" || filter == $0.kind.rawValue || (filter == "Insulin" && [.basal,.bolus].contains($0.kind)) }
++            if list.isEmpty { Text("No matching entries").padding() }
++            List(list) { row($0) }.listStyle(.plain)
++        }
++    }
++    func row(_ e: ReviewEntry) -> some View {
++        HStack {
++            Text(e.date,style:.time).foregroundStyle(.secondary)
++            Text(e.kind.rawValue)
++            Spacer()
++            Text(String(format:e.kind == .glucose ? "%.1f mmol/L" : e.kind == .carbs ? "%.1f g" : "%.3f U",e.value)).monospacedDigit()
++        }
++    }
++    var podView: some View {
++        let draft = ReviewPod(start:start,end:end,site:site,reason:reason)
++        return VStack(alignment:.leading,spacing:14) {
++            Text("Completed DASH pods").font(.title2.bold())
++            Text(persistPods ? "Manual journal saved in this app. No pump changes." : "Manual review only. Entries clear when you close this preview.").font(.caption)
++            DatePicker("Activated",selection:$start,in:...Date())
++            DatePicker("Removed",selection:$end,in:...Date())
++            Picker("Site",selection:$site) {
++                ForEach(["Left abdomen","Right abdomen","Left arm","Right arm","Other"],id: \.self) { Text($0) }
++            }
++            Picker("Reason",selection:$reason) {
++                ForEach(["Scheduled change","Pain","Itching","Leak","Empty","Fault","Other"],id: \.self) { Text($0) }
++            }
++            if podError { Text("Unable to read or save the journal. Reopen History and try again.").foregroundStyle(.red) }
++            if draft.allowed(in:pods,now:Date()) {
++                Button("Add completed pod") { updatePods(pods + [draft]) }.disabled(persistPods && !loadedPods).buttonStyle(.borderedProminent)
++            } else { Text("Check dates for reversed or overlapping wear times.") }
++            ForEach(pods.sorted { $0.start > $1.start }) { p in
++                Divider()
++                Text("\(p.site)  ·  \(p.minutes/60)h \(p.minutes%60)m").bold()
++                Text(p.start.formatted() + " – " + p.end.formatted())
++                Text(p.reason)
++                Button("Remove journal entry", role: .destructive) { updatePods(pods.filter { $0.id != p.id }) }
++            }
++        }
++    }
++}
++
++
++@available(iOS 17, macOS 14, *)
++struct ReviewScreen: View {
++    @State private var records: [ReviewEntry]?
++    @State private var until = Date()
++    @State private var failed = false
++    @State private var request = UUID()
++    var body: some View {
++        VStack {
++            if let records {
++                ReviewView(records: records, until: until, source: "Loop records only", persistPods: true)
++            } else if failed {
++                Text("History unavailable. Unlock your device and check Health permissions.")
++                Button("Retry") { failed = false; request = UUID() }
++            } else {
++                ProgressView("Reading the last 90 days…")
++            }
++        }
++        .task(id: request) {
++            let now = Date()
++            do {
++                let items = try await ReviewHealth.load(store: HKHealthStore(), source: .default(), start: now.addingTimeInterval(-90*86400), end: now)
++                guard !Task.isCancelled else { return }
++                until = now
++                records = items
++            } catch {
++                if !Task.isCancelled { failed = true }
++            }
++        }
++    }
++}
++
++enum ReviewPodStore {
++    static func location() throws -> URL {
++        let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
++        return folder.appendingPathComponent("ReviewPodJournal-v1.json")
++    }
++    static func read(from url: URL) throws -> [ReviewPod] {
++        do { return try JSONDecoder().decode([ReviewPod].self, from: Data(contentsOf: url)) }
++        catch let e as CocoaError where e.code == .fileReadNoSuchFile { return [] }
++    }
++    static func save(_ rows: [ReviewPod], to url: URL) throws {
++        let data = try JSONEncoder().encode(rows)
++        #if os(iOS)
++        try data.write(to: url, options: [.atomic, .completeFileProtection])
++        #else
++        try data.write(to: url, options: .atomic)
++        #endif
++    }
++}
+ 
+ public struct SettingsView: View {
+     @EnvironmentObject private var displayGlucosePreference: DisplayGlucosePreference
+@@ -97,6 +406,13 @@
+                         menuItemsForSection(name: customSectionName)
+                     }
+ 
++                    if #available(iOS 17.0, *) {
++                        Section {
++                            NavigationLink(destination: ReviewScreen()) {
++                                Label("History", systemImage: "chart.xyaxis.line")
++                            }
++                        }
++                    }
+                     supportSection
+ 
+                     if let profileExpiration = BuildDetails.default.profileExpiration, FeatureFlags.profileExpirationSettingsViewEnabled {
