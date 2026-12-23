@@ -10,7 +10,7 @@ permissions:
 jobs:
   simulator:
     runs-on: macos-26-intel
-    timeout-minutes: 55
+    timeout-minutes: 85
     steps:
       - uses: actions/checkout@v5
         with:
@@ -24,8 +24,17 @@ jobs:
           git apply --whitespace=error patches/LoopHistory.patch
           test "$(git -C Loop diff --name-only)" = Loop/Views/SettingsView.swift
           git -C Loop diff --check
+      - name: Type-check History independently with the iOS SDK
+        run: |
+          set -eu
+          export DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer
+          file="$RUNNER_TEMP/History.swift"
+          printf 'import SwiftUI\nimport HealthKit\n' > "$file"
+          sed -n '/^import Charts$/,/^public struct SettingsView: View {/p' Loop/Loop/Views/SettingsView.swift | sed '$d' >> "$file"
+          grep -q '^struct ReviewScreen: View' "$file"
+          xcrun --sdk iphonesimulator swiftc -typecheck -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target x86_64-apple-ios17.0-simulator "$file"
       - name: Compile simulator without signing or uploading
         run: |
           set -eu
           export DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer
-          xcodebuild -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          xcodebuild -jobs 2 -quiet -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -configuration Debug -destination 'generic/platform=iOS Simulator' ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
