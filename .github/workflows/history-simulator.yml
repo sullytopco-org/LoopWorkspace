@@ -1,0 +1,31 @@
+name: History simulator check
+on:
+  push:
+    branches: [history-preview]
+    paths:
+      - 'patches/LoopHistory.patch'
+      - '.github/workflows/history-simulator.yml'
+permissions:
+  contents: read
+jobs:
+  simulator:
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify base and limit patch to the Settings view
+        run: |
+          set -eu
+          test "$(git -C Loop rev-parse HEAD)" = c2fddb76a20500bbbd0be5d4133d64382feae689
+          git apply --check patches/LoopHistory.patch
+          git apply --whitespace=error patches/LoopHistory.patch
+          test "$(git -C Loop diff --name-only)" = Loop/Views/SettingsView.swift
+          git -C Loop diff --check
+      - name: Compile simulator without signing or uploading
+        run: |
+          set -eu
+          export DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer
+          xcodebuild -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
