@@ -47,12 +47,17 @@ jobs:
           entries = action.find('BuildActionEntries')
           plugins = [e for e in entries if e.find('BuildableReference').get('BuildableName').endswith('.loopplugin')]
           assert plugins, 'No plugin targets found'
-          entries[:] = plugins
+          frameworks = [e for e in entries if e.find('BuildableReference').get('BuildableName').endswith('.framework')]
+          assert any(e.find('BuildableReference').get('BuildableName') == 'LoopTestingKit.framework' for e in frameworks)
+          entries[:] = frameworks
           scheme = ET.Element('Scheme', tree.getroot().attrib)
           scheme.append(action)
+          ET.ElementTree(scheme).write(folder / 'HistoryFrameworks.xcscheme', encoding='UTF-8', xml_declaration=True)
+          entries[:] = frameworks + plugins
           ET.ElementTree(scheme).write(folder / 'HistoryPlugins.xcscheme', encoding='UTF-8', xml_declaration=True)
           PY
-          for scheme in HistoryPlugins LoopWorkspace; do
+          for scheme in HistoryFrameworks HistoryPlugins LoopWorkspace; do
+            echo "Building $scheme"
             xcodebuild -jobs 2 -quiet -workspace LoopWorkspace.xcworkspace -scheme "$scheme" -derivedDataPath "$RUNNER_TEMP/HistoryBuild" -configuration Debug -destination 'generic/platform=iOS Simulator' ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
           done
           app="$RUNNER_TEMP/HistoryBuild/Build/Products/Debug-iphonesimulator/Loop.app"
