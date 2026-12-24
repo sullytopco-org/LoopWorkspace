@@ -65,3 +65,95 @@ jobs:
           for framework in "$app"/Frameworks/*.framework; do
             plutil -lint "$framework/Info.plist"
           done
+  screenshots:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify base and limit patch to the Settings view
+        run: |
+          set -eu
+          test "$(git -C Loop rev-parse HEAD)" = c2fddb76a20500bbbd0be5d4133d64382feae689
+          git apply --check patches/LoopHistory.patch
+          git apply --whitespace=error patches/LoopHistory.patch
+          test "$(git -C Loop diff --name-only)" = Loop/Views/SettingsView.swift
+          git -C Loop diff --check
+      - name: Type-check History independently with the iOS SDK
+        run: |
+          set -eu
+          export DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer
+          file="$RUNNER_TEMP/History.swift"
+          printf 'import SwiftUI\nimport HealthKit\n' > "$file"
+          sed -n '/^import Charts$/,/^public struct SettingsView: View {/p' Loop/Loop/Views/SettingsView.swift | sed '$d' >> "$file"
+          grep -q '^struct ReviewScreen: View' "$file"
+          xcrun --sdk iphonesimulator swiftc -typecheck -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target x86_64-apple-ios17.0-simulator "$file"
+      - name: Run the four History views on a simulated iPhone with synthetic records
+        run: |
+          set -eu
+          export DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer
+          cd "$RUNNER_TEMP"
+          sed -i '' 's/@State private var section/@State var section/' History.swift
+          cat > Preview.swift <<'SWIFT'
+          import SwiftUI
+          @main struct PreviewApp: App {
+              let now = Date()
+              let page = CommandLine.arguments.last ?? "Day"
+              var body: some Scene {
+                  WindowGroup {
+                      ReviewView(records: records(), until: now, source: "DEMO DATA", section: page)
+                          .task {
+                              try? await Task.sleep(nanoseconds: 2_000_000_000)
+                              let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents/" + page)
+                              try! page.write(to: url, atomically: true, encoding: .utf8)
+                          }
+                  }
+              }
+              func records() -> [ReviewEntry] {
+                  var rows = [ReviewEntry]()
+                  for i in 1...4320 {
+                      let date = now.addingTimeInterval(-300 * Double(i))
+                      let v = 7.1 + 3.5 * sin(Double(i) / 14)
+                      if i % 80 < 75 { rows.append(ReviewEntry(date, .glucose, v)) }
+                      if i % 96 == 1 { rows.append(ReviewEntry(date, .carbs, 32)) }
+                      if i % 96 == 2 { rows.append(ReviewEntry(date, .bolus, 3)) }
+                  }
+                  let t = ReviewStats(rows, start: now.addingTimeInterval(-14*86400), end: now)
+                  precondition(t.gmi != nil && t.high > 0 && t.low > 0 && t.range > 0)
+                  return rows
+              }
+          }
+          SWIFT
+          mkdir Preview.app shots
+          cat > Preview.app/Info.plist <<'PLIST'
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>local.history.preview</string>
+          <key>CFBundleName</key><string>Preview</string>
+          <key>CFBundleExecutable</key><string>Preview</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>MinimumOSVersion</key><string>17.0</string>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>UILaunchScreen</key><dict/>
+          </dict></plist>
+          PLIST
+          xcrun --sdk iphonesimulator swiftc -parse-as-library -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -target x86_64-apple-ios17.0-simulator History.swift Preview.swift -o Preview.app/Preview
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for key,devices in reversed(list(json.load(sys.stdin)["devices"].items())) if "iOS-26" in key for d in devices if d["name"].startswith("iPhone")))')
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" Preview.app
+          for page in Day Trends Log Pods; do
+            xcrun simctl launch --terminate-running-process "$device" local.history.preview "$page"
+            dir=$(xcrun simctl get_app_container "$device" local.history.preview data)
+            for i in {1..45}; do test ! -f "$dir/Documents/$page" || break; sleep 1; done
+            grep -q "$page" "$dir/Documents/$page"
+            xcrun simctl io "$device" screenshot "shots/$page.png"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: history-demo-only
+          path: ${{ runner.temp }}/shots/*.png
+          retention-days: 3
+          if-no-files-found: error
