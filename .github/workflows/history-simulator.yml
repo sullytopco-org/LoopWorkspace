@@ -37,4 +37,26 @@ jobs:
         run: |
           set -eu
           export DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer
-          xcodebuild -jobs 2 -quiet -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -configuration Debug -destination 'generic/platform=iOS Simulator' ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          # Use the workspace's plugin targets in a temporary scheme on this runner.
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          folder = Path('LoopWorkspace.xcworkspace/xcshareddata/xcschemes')
+          tree = ET.parse(folder / 'LoopWorkspace.xcscheme')
+          action = tree.getroot().find('BuildAction')
+          entries = action.find('BuildActionEntries')
+          plugins = [e for e in entries if e.find('BuildableReference').get('BuildableName').endswith('.loopplugin')]
+          assert plugins, 'No plugin targets found'
+          entries[:] = plugins
+          scheme = ET.Element('Scheme', tree.getroot().attrib)
+          scheme.append(action)
+          ET.ElementTree(scheme).write(folder / 'HistoryPlugins.xcscheme', encoding='UTF-8', xml_declaration=True)
+          PY
+          for scheme in HistoryPlugins LoopWorkspace; do
+            xcodebuild -jobs 2 -quiet -workspace LoopWorkspace.xcworkspace -scheme "$scheme" -derivedDataPath "$RUNNER_TEMP/HistoryBuild" -configuration Debug -destination 'generic/platform=iOS Simulator' ARCHS=x86_64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          done
+          app="$RUNNER_TEMP/HistoryBuild/Build/Products/Debug-iphonesimulator/Loop.app"
+          test -x "$app/Loop"
+          for framework in "$app"/Frameworks/*.framework; do
+            plutil -lint "$framework/Info.plist"
+          done
